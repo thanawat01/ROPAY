@@ -1,12 +1,26 @@
-# RO Pay — ตั้งค่า Worker (ใช้กับคำสั่ง npx wrangler deploy)
+# RO Pay — ตั้งค่า Worker (Cloudflare Workers Builds ใช้ไฟล์นี้ตอน deploy)
+#
+# ⚠️ ข้อมูลผู้เล่น (บัญชี/ตัวละคร) เก็บใน Durable Object "Room" ของ Worker ชื่อ "ropay"
+#    deploy ใหม่กี่ครั้งข้อมูลก็ไม่หาย — ขอแค่ "อย่าเปลี่ยน" 3 อย่างนี้:
+#    1) name = "ropay"            (เปลี่ยนชื่อ = ได้ Worker ใหม่ ข้อมูลว่างเปล่า)
+#    2) class_name = "Room"        (เปลี่ยนชื่อคลาส = ข้อมูลเดิมเข้าไม่ถึง)
+#    3) [[migrations]] เดิม        (ห้ามลบ ห้ามใส่ deleted_classes / renamed_classes)
+#    อัปไฟล์เกมใหม่ลง bucket "ropay" ไม่แตะข้อมูลผู้เล่นเลย
+#    สำรองข้อมูลอัตโนมัติทุกวันตี 4 ลง bucket "ropay-backup" (ส่วนตัว) — กู้ได้จาก GM Tool
 name = "ropay"
 main = "worker.js"
 compatibility_date = "2025-06-01"
 workers_dev = true
 
+# ไฟล์เกม (ro-pay.html, เพลง, รูป)
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "ropay"
+
+# ไฟล์สำรองข้อมูลผู้เล่น (ห้ามเปิด Public access)
+[[r2_buckets]]
+binding = "BACKUP"
+bucket_name = "ropay-backup"
 
 [[durable_objects.bindings]]
 name = "ROOM"

@@ -132,6 +132,7 @@ async function serve(req, env, url) {
 // =====================================================================
 const ID_RE = /^[A-Za-z0-9_]{4,23}$/, SRV_RE = /^[A-Za-z0-9_]{1,20}$/;
 const SNAP_EVERY = 10 * 60000, SNAP_KEEP = 10, MAX_CHAR = 120000;
+const nextBackup = () => { const d = new Date(); d.setUTCHours(21, 0, 0, 0); if (d <= Date.now()) d.setUTCDate(d.getUTCDate() + 1); return d.getTime(); };   // 04:00 เวลาไทย
 const nameErr = n => { n = String(n || "");
   if (n.length < 4 || n.length > 23) return "ชื่อตัวละครต้องยาว 4–23 ตัวอักษร";
   if (/[<>"'\\%]/.test(n) || n !== n.trim() || /\s{2,}/.test(n)) return "ชื่อมีตัวอักษรที่ใช้ไม่ได้";
@@ -144,7 +145,7 @@ const rnd = n => hex(crypto.getRandomValues(new Uint8Array(n)));
 export class Room extends DurableObject {
   async fetch(req) {
     const url = new URL(req.url), path = url.pathname;
-    if (path === "/count") return Response.json({ n: this.ctx.getWebSockets().length });
+    if (path === "/count") return Response.json({ n: this.ctx.getWebSockets().length - this.ctx.getWebSockets("obs").length });   // ไม่นับช่องดูของ GM
     if (path === "/check") return Response.json(await this.banCheck(url.searchParams.get("id"), url.searchParams.get("d"), url.searchParams.get("ip")) || { ban: false });
     if (path === "/api") return Response.json(await this.gmApi(await req.json()));
     if (path === "/acc") { let d; try { d = JSON.parse(await req.text()); } catch (e) { return Response.json({ ok: false, error: "bad json" }); }
@@ -155,9 +156,12 @@ export class Room extends DurableObject {
     }
     // ห้องรวมของเซิร์ฟเวอร์ (__all:ชื่อเซิร์ฟ) รับได้ 300 คน = เซิร์ฟเต็ม · ห้องแผนที่รับได้ 100
     const cap = (url.searchParams.get("map") || "").startsWith("__all:") ? 300 : 100;
-    if (this.ctx.getWebSockets().length >= cap) return new Response("Room full", { status: 503 });
+    // GM เฝ้าดูทุกเซิร์ฟเวอร์ (obs=1 + รหัส GM): ไม่นับเป็นผู้เล่น · ไม่ติดจำนวนเต็ม
+    const obs = url.searchParams.get("obs") === "1";
+    if (obs && url.searchParams.get("k") !== (this.env.GM_KEY || "P@ssw0rd")) return new Response("Forbidden", { status: 403 });
+    if (!obs && this.ctx.getWebSockets().length - this.ctx.getWebSockets("obs").length >= cap) return new Response("Room full", { status: 503 });
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server);
+    this.ctx.acceptWebSocket(server, obs ? ["obs"] : []);
     // ค่าที่ใช้ร่วมกันทั้งเซิร์ฟเวอร์ (เช่น % จำนวนมอนสเตอร์) — ส่งให้คนที่เพิ่งเข้ามา
     const cfg = await this.ctx.storage.get("cfg");
     if (cfg) try { server.send(JSON.stringify({ t: "cfg", id: "server", n: "server", ...cfg })); } catch (e) { }
@@ -218,7 +222,29 @@ export class Room extends DurableObject {
     while (true) { const o = await this.ctx.storage.get("n:" + n.toLowerCase()); if (!o || (o.id === idl && o.srv === s && o.slot === slot)) return n; n = String(name).slice(0, 20) + "_" + (++i); }
   }
 
+  // ======================= สำรองข้อมูลผู้เล่นอัตโนมัติ (ลง R2 bucket "ropay-backup" แบบส่วนตัว) =======================
+  // ทุกวันตี 4 (เวลาไทย) + กดสำรองเองได้ใน GM Tool · เก็บ 40 ไฟล์ล่าสุด · ใช้กู้บัญชีที่เสียหายได้
+  async ensureAlarm() {
+    if (this._alarmOk) return; this._alarmOk = true;
+    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(nextBackup());
+  }
+  async alarm() {
+    try { await this.backup("auto"); }
+    finally { await this.ctx.storage.setAlarm(nextBackup()); }
+  }
+  async backup(kind, by) {
+    if (!this.env.BACKUP) return { ok: false, error: "ยังไม่ได้ผูก bucket สำรองข้อมูล (BACKUP) ใน wrangler.toml" };
+    const keys = {}; let n = 0;
+    for (const [k, v] of await this.ctx.storage.list()) if (!/^(ri:|idx_ok$|cfg$)/.test(k)) { keys[k] = v; if (k.startsWith("a:")) n++; }
+    const name = `ropay-${new Date().toISOString().replace(/[:.]/g, "-")}-${kind}.json`, body = JSON.stringify({ v: 1, at: Date.now(), keys });
+    await this.env.BACKUP.put(name, body, { httpMetadata: { contentType: "application/json" } });
+    const L = (await this.env.BACKUP.list({ prefix: "ropay-" })).objects.sort((a, b) => b.uploaded - a.uploaded);
+    for (const o of L.slice(40)) await this.env.BACKUP.delete(o.key);
+    if (kind !== "auto") await this.log(`สำรองข้อมูล (${n} บัญชี · ${(body.length / 1024).toFixed(0)} KB)`, by);
+    return { ok: true, name, size: body.length, accounts: n };
+  }
   async accApi(d, ip) {
+    await this.ensureAlarm();
     const op = d.op, dev = String(d.dev || "").slice(0, 40);
     // ---------- เช็กชื่อตัวละครซ้ำ (ทั้งเกม ทุกเซิร์ฟเวอร์) ----------
     if (op === "checkname") {
@@ -351,7 +377,35 @@ export class Room extends DurableObject {
 
   // ======================= คำสั่ง GM =======================
   async gmApi(d) {
+    await this.ensureAlarm();
     const id = String(d.id || "").trim(), idl = id.toLowerCase(), by = String(d.by || "GM").slice(0, 24);
+    if (d.op === "backup") return await this.backup("manual", by);
+    if (d.op === "backups") {
+      if (!this.env.BACKUP) return { ok: true, files: [], nobind: true };
+      const L = (await this.env.BACKUP.list({ prefix: "ropay-" })).objects.sort((a, b) => b.uploaded - a.uploaded);
+      return { ok: true, files: L.map(o => ({ name: o.key, size: o.size, at: +o.uploaded })), next: await this.ctx.storage.getAlarm() };
+    }
+    if (d.op === "restoreacc") {                          // กู้บัญชีเดียว (ตัวละคร/คลัง/ประวัติ) จากไฟล์สำรอง — บัญชีอื่นไม่โดน
+      if (!this.env.BACKUP) return { ok: false, error: "ยังไม่ได้ผูก bucket สำรองข้อมูล" };
+      const f = await this.env.BACKUP.get(String(d.file || "")); if (!f) return { ok: false, error: "ไม่พบไฟล์สำรอง" };
+      const K = (await f.json()).keys || {};
+      if (!K["a:" + idl]) return { ok: false, error: `ไม่มีบัญชี "${id}" ในไฟล์สำรองนี้` };
+      await this.backup("pre-restore", by);                // สำรองสถานะปัจจุบันไว้ก่อน (เผื่อกู้ผิด)
+      const mine = k => k === "a:" + idl || ["c:", "s:", "i:", "h:"].some(p => k.startsWith(p + idl + ":"));
+      const ver = {};
+      for (const [k, c] of await this.ctx.storage.list({ prefix: "c:" + idl + ":" })) { ver[k] = c._v | 0; await this.ctx.storage.delete("n:" + String(c.name).toLowerCase()); }
+      for (const p of ["c:", "s:", "i:", "h:"]) for (const k of (await this.ctx.storage.list({ prefix: p + idl + ":" })).keys()) await this.ctx.storage.delete(k);
+      let nc = 0;
+      for (const [k, v] of Object.entries(K)) if (mine(k)) {
+        if (k.startsWith("c:")) { v._v = Math.max(ver[k] || 0, v._v | 0) + 1; v._t = Date.now(); nc++;
+          const [, , s, slot] = k.split(":"), nn = await this.uniqueName(v.name, idl, s, +slot); v.name = nn;
+          await this.ctx.storage.put("n:" + nn.toLowerCase(), { id: idl, srv: s, slot: +slot }); await this.idxPut(idl, s, +slot, v); }
+        if (k.startsWith("i:")) continue;
+        await this.ctx.storage.put(k, v);
+      }
+      await this.log(`กู้บัญชี ${id} จากไฟล์สำรอง ${d.file} (${nc} ตัวละคร)`, by);
+      return { ok: true, chars: nc, _kick: { a: idl, reason: "GM กู้ข้อมูลบัญชีของคุณจากไฟล์สำรอง — กรุณาล็อกอินใหม่" } };
+    }
     if (d.op === "list") {
       const bans = [], now = Date.now();
       for (const [kk, b] of await this.ctx.storage.list({ prefix: "b:" })) { if (b.until && b.until < now) await this.ctx.storage.delete(kk); else bans.push(b); }
