@@ -1,22 +1,38 @@
-/* RO Pay — Worker: เสิร์ฟไฟล์เกมจาก R2 (ซ่อน .html) + ห้องเล่นหลายคน (Durable Object ต่อแผนที่) */
+/* RO Pay — Worker
+   · เสิร์ฟไฟล์เกมจาก R2 bucket (ซ่อน .html) — ไม่ยุ่งกับข้อมูลผู้เล่น
+   · ห้องเล่นหลายคน (Durable Object ต่อแผนที่ / ต่อเซิร์ฟเวอร์)
+   · บัญชีผู้เล่น + เซฟตัวละคร + ระบบ GM (บล็อก ID/เครื่อง/IP · ตรวจจับโกง · ย้อนข้อมูล)
+     เก็บใน Durable Object ห้อง "__gm" (คนละที่กับไฟล์เกมใน R2) */
 import { DurableObject } from "cloudflare:workers";
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    const ip = req.headers.get("CF-Connecting-IP") || "";
 
-    // ---- เล่นหลายคน: wss://…/ws?map=prontera ----
+    // ---- เล่นหลายคน: wss://…/ws?map=prontera&a=<ID>&d=<เครื่อง> ----
     if (url.pathname === "/ws") {
       if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket", { status: 426 });
       const map = (url.searchParams.get("map") || "lobby").slice(0, 40);
-      const acc = (url.searchParams.get("a") || "").slice(0, 24);
-      if (acc && (await banOf(env, acc))) return new Response("Banned", { status: 403 });   // บัญชีถูกบล็อก = เข้าห้องไม่ได้
+      const acc = (url.searchParams.get("a") || "").slice(0, 24), dev = (url.searchParams.get("d") || "").slice(0, 40);
+      if (acc && (await banOf(env, acc, dev, ip))) return new Response("Banned", { status: 403 });   // ถูกบล็อก = เข้าห้องไม่ได้
       return env.ROOM.get(env.ROOM.idFromName(map)).fetch(req);
     }
 
-    // ---- ระบบ GM: เช็กสถานะบล็อก (หน้า Login) · จัดการบล็อก/เตะ (ต้องมีรหัส GM) ----
+    // ---- บัญชีผู้เล่น: สมัคร / ล็อกอิน / เซฟ / สร้าง-ลบตัวละคร ----
+    if (url.pathname === "/acc") {
+      if (req.method === "OPTIONS") return json({});
+      if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+      const body = await req.text(); if (body.length > 400000) return json({ ok: false, error: "ข้อมูลใหญ่เกินไป" }, 413);
+      const r = await gmRoom(env).fetch("https://gm/acc", { method: "POST", body, headers: { "x-ip": ip } });
+      const out = await r.json();
+      if (out._kick) { await kickAll(env, out._kick); delete out._kick; }
+      return json(out);
+    }
+
+    // ---- ระบบ GM ----
     if (url.pathname === "/gm/check") {
-      const b = await banOf(env, url.searchParams.get("id") || "");
+      const b = await banOf(env, url.searchParams.get("id") || "", url.searchParams.get("d") || "", ip);
       return json(b ? { ban: true, until: b.until, reason: b.reason } : { ban: false });
     }
     if (url.pathname === "/gm/api") {
@@ -26,27 +42,22 @@ export default {
       if (!d || d.k !== gmKey(env)) return json({ ok: false, error: "รหัส GM ไม่ถูกต้อง" }, 403);
       const r = await gmRoom(env).fetch("https://gm/api", { method: "POST", body: JSON.stringify(d) });
       const out = await r.json();
-      if (out.ok && (d.op === "ban" || d.op === "kick")) {           // เตะออกจากทุกเซิร์ฟเวอร์ทันที
-        const srv = (Array.isArray(d.srv) ? d.srv : SERVERS).filter(x => /^[A-Za-z0-9_]{1,20}$/.test(x)).slice(0, 12);
-        const msg = JSON.stringify({ a: String(d.id || ""), ban: d.op === "ban" ? out.ban : null, reason: String(d.reason || "").slice(0, 100) });
-        await Promise.all(srv.map(n => env.ROOM.get(env.ROOM.idFromName("__all:" + n)).fetch("https://room/kick", { method: "POST", body: msg }).catch(() => { })));
-      }
+      if (out._kick) { await kickAll(env, out._kick, d.srv); delete out._kick; }   // เตะออกจากทุกเซิร์ฟเวอร์ทันที
       return json(out);
     }
 
-    // ---- จำนวนคนออนไลน์แต่ละเซิร์ฟเวอร์ (หน้า Select Service): /online?s=Odin,Thor,... ----
+    // ---- จำนวนคนออนไลน์แต่ละเซิร์ฟเวอร์ (หน้า Select Service): /online?s=Chaos,Loki,... ----
     if (url.pathname === "/online") {
       const names = (url.searchParams.get("s") || "").split(",").map(x => x.trim()).filter(x => /^[A-Za-z0-9_]{1,20}$/.test(x)).slice(0, 12);
       const out = {};
       await Promise.all(names.map(async n => {
         try { const r = await env.ROOM.get(env.ROOM.idFromName("__all:" + n)).fetch("https://room/count"); out[n] = (await r.json()).n; } catch (e) { out[n] = 0; }
       }));
-      return new Response(JSON.stringify(out), { headers: { "content-type": "application/json", "cache-control": "no-store", "access-control-allow-origin": "*" } });
+      return json(out);
     }
 
     // ---- ไฟล์เกม ----
     // เบราว์เซอร์ที่ยังจำหน้าแรกเวอร์ชันเก่า (Worker รุ่นแรกให้เก็บไว้ 1 วัน): สั่งล้างแคช HTTP ของเว็บนี้ครั้งเดียว
-    // → เข้าเว็บครั้งต่อไปจะได้หน้าโหลดใหม่ทันที (ไม่แตะตัวเกมที่เก็บไว้ใน Cache Storage)
     const fresh = /(?:^|;\s*)rpv=3(?:;|$)/.test(req.headers.get("cookie") || "");
     const res = await serve(req, env, url);
     if (fresh || req.method !== "GET") return res;
@@ -62,9 +73,17 @@ const SERVERS = ["Chaos", "Loki", "Iris", "Fenrir", "Lydia", "Sarah"];
 const gmKey = env => env.GM_KEY || "P@ssw0rd";
 const gmRoom = env => env.ROOM.get(env.ROOM.idFromName("__gm"));
 const json = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { "content-type": "application/json", "cache-control": "no-store", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type" } });
-async function banOf(env, id) {
-  id = String(id || "").trim().toLowerCase(); if (!id || id.length > 24) return null;
-  try { const r = await gmRoom(env).fetch("https://gm/check?id=" + encodeURIComponent(id)); const j = await r.json(); return j.ban ? j : null; } catch (e) { return null; }
+async function banOf(env, id, dev, ip) {
+  id = String(id || "").trim().toLowerCase(); if (id.length > 24) return null;
+  try {
+    const q = new URLSearchParams({ id, d: String(dev || "").slice(0, 40), ip: String(ip || "") });
+    const r = await gmRoom(env).fetch("https://gm/check?" + q); const j = await r.json(); return j.ban ? j : null;
+  } catch (e) { return null; }
+}
+async function kickAll(env, k, srv) {
+  const list = (Array.isArray(srv) ? srv : SERVERS).filter(x => /^[A-Za-z0-9_]{1,20}$/.test(x)).slice(0, 12);
+  const msg = JSON.stringify(k);
+  await Promise.all(list.map(n => env.ROOM.get(env.ROOM.idFromName("__all:" + n)).fetch("https://room/kick", { method: "POST", body: msg }).catch(() => { })));
 }
 
 async function serve(req, env, url) {
@@ -105,19 +124,32 @@ async function serve(req, env, url) {
   }
 }
 
-// ห้อง 1 ห้อง = 1 แผนที่ · ส่งต่อข้อความให้ทุกคนในห้อง (ใช้ Hibernation API ประหยัดโควตา)
+// =====================================================================
+// Room = Durable Object ตัวเดียวใช้ 3 แบบ (ตามชื่อห้อง):
+//   · "<เซิร์ฟ>:<แผนที่>"  ห้องแผนที่ (ส่งต่อตำแหน่ง/แชต)
+//   · "__all:<เซิร์ฟ>"     ห้องรวมของเซิร์ฟเวอร์ (ใครออนไลน์ · กระซิบ · เพื่อน · คำสั่งเตะ)
+//   · "__gm"               ฐานข้อมูลบัญชีผู้เล่น + ระบบ GM (ไม่มีคนต่อ WebSocket)
+// =====================================================================
+const ID_RE = /^[A-Za-z0-9_]{4,23}$/, SRV_RE = /^[A-Za-z0-9_]{1,20}$/;
+const SNAP_EVERY = 10 * 60000, SNAP_KEEP = 10, MAX_CHAR = 120000;
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, "0")).join("");
+const rnd = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+
 export class Room extends DurableObject {
   async fetch(req) {
-    const path = new URL(req.url).pathname;
+    const url = new URL(req.url), path = url.pathname;
     if (path === "/count") return Response.json({ n: this.ctx.getWebSockets().length });
-    if (path === "/check") return Response.json(await this.banGet(new URL(req.url).searchParams.get("id")) || { ban: false });
+    if (path === "/check") return Response.json(await this.banCheck(url.searchParams.get("id"), url.searchParams.get("d"), url.searchParams.get("ip")) || { ban: false });
     if (path === "/api") return Response.json(await this.gmApi(await req.json()));
-    if (path === "/kick") {                               // จาก /gm/api เท่านั้น (ผู้เล่นส่ง t:"kick" เองไม่ได้)
+    if (path === "/acc") { let d; try { d = JSON.parse(await req.text()); } catch (e) { return Response.json({ ok: false, error: "bad json" }); }
+      try { return Response.json(await this.accApi(d || {}, req.headers.get("x-ip") || "")); } catch (e) { return Response.json({ ok: false, error: "เซิร์ฟเวอร์ผิดพลาด: " + e.message }); } }
+    if (path === "/kick") {                               // จาก Worker เท่านั้น (ผู้เล่นส่ง t:"kick" เองไม่ได้)
       const d = await req.json(); this.broadcast(null, JSON.stringify({ t: "kick", id: "server", n: "server", ...d }));
       return Response.json({ ok: true });
     }
     // ห้องรวมของเซิร์ฟเวอร์ (__all:ชื่อเซิร์ฟ) รับได้ 300 คน = เซิร์ฟเต็ม · ห้องแผนที่รับได้ 100
-    const cap = (new URL(req.url).searchParams.get("map") || "").startsWith("__all:") ? 300 : 100;
+    const cap = (url.searchParams.get("map") || "").startsWith("__all:") ? 300 : 100;
     if (this.ctx.getWebSockets().length >= cap) return new Response("Room full", { status: 503 });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
@@ -126,12 +158,241 @@ export class Room extends DurableObject {
     if (cfg) try { server.send(JSON.stringify({ t: "cfg", id: "server", n: "server", ...cfg })); } catch (e) { }
     return new Response(null, { status: 101, webSocket: client });
   }
+
+  // ======================= บล็อก (ID / เครื่อง / IP) =======================
+  async live(k) {                                         // อ่านรายการบล็อก · หมดเวลาแล้ว = ลบทิ้ง
+    const b = await this.ctx.storage.get(k); if (!b) return null;
+    if (b.until && b.until < Date.now()) { await this.ctx.storage.delete(k); return null; }
+    return b;
+  }
+  async banCheck(id, dev, ip) {
+    id = String(id || "").trim().toLowerCase();
+    let b = id && await this.live("b:" + id);
+    if (!b && dev) { const x = await this.live("bd:" + dev); if (x) b = await this.live("b:" + x.id) || x; }
+    if (!b && ip) { const x = await this.live("bi:" + ip); if (x) b = await this.live("b:" + x.id) || x; }
+    return b ? { ban: true, id: b.id, until: b.until, reason: b.reason || "" } : null;
+  }
+
+  // ======================= บัญชีผู้เล่น =======================
+  async secret() {
+    if (!this._hk) this._hk = await crypto.subtle.importKey("raw", new TextEncoder().encode(this.env.TOKEN_SECRET || ("ropay-tok:" + (this.env.GM_KEY || "P@ssw0rd"))), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return this._hk;
+  }
+  async token(id) {
+    const p = id + "." + (Date.now() + 7 * 864e5);
+    return p + "." + b64u(await crypto.subtle.sign("HMAC", await this.secret(), new TextEncoder().encode(p)));
+  }
+  async tokenId(t) {
+    const m = String(t || "").match(/^([a-z0-9_]{4,23})\.(\d+)\.([A-Za-z0-9_-]+)$/); if (!m || +m[2] < Date.now()) return null;
+    const sig = b64u(await crypto.subtle.sign("HMAC", await this.secret(), new TextEncoder().encode(m[1] + "." + m[2])));
+    return sig === m[3] ? m[1] : null;
+  }
+  async pwHash(ph, salt) {                                // ph = รหัสที่เครื่องผู้เล่น hash มาแล้ว → hash ซ้ำอีกชั้นพร้อม salt
+    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(ph)), "PBKDF2", false, ["deriveBits"]);
+    return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: 2000 }, k, 256));
+  }
+  async loadAcc(idl, meta) {
+    const srv = {};
+    for (const [k, c] of await this.ctx.storage.list({ prefix: "c:" + idl + ":" })) {
+      const [, , s, slot] = k.split(":"); (srv[s] || (srv[s] = { chars: [], storage: [] })).chars[+slot] = c;
+    }
+    for (const [k, st] of await this.ctx.storage.list({ prefix: "s:" + idl + ":" })) { const s = k.split(":")[2]; (srv[s] || (srv[s] = { chars: [], storage: [] })).storage = st; }
+    for (const s in srv) for (let i = 0; i < srv[s].chars.length; i++) if (!srv[s].chars[i]) srv[s].chars[i] = null;
+    return { id: meta.id, srv, cash: meta.cash || 0, bank: meta.bank || 0, friends: meta.friends || {}, created: meta.created };
+  }
+  async flag(f) { const L = (await this.ctx.storage.get("flags")) || []; L.unshift({ at: Date.now(), ...f }); await this.ctx.storage.put("flags", L.slice(0, 300)); }
+  async log(t, by) { const L = (await this.ctx.storage.get("log")) || []; L.unshift({ t, at: Date.now(), by: by || "GM" }); await this.ctx.storage.put("log", L.slice(0, 200)); }
+  touch(meta, dev, ip) {
+    const add = (L, v, n) => { L = (L || []).filter(x => x !== v); if (v) L.unshift(v); return L.slice(0, n); };
+    meta.last = Date.now(); meta.devs = add(meta.devs, dev, 10); meta.ips = add(meta.ips, ip, 10);
+  }
+  async uniqueName(name, idl, s, slot) {
+    let n = String(name || "").slice(0, 23), i = 1;
+    while (true) { const o = await this.ctx.storage.get("n:" + n.toLowerCase()); if (!o || (o.id === idl && o.srv === s && o.slot === slot)) return n; n = String(name).slice(0, 20) + "_" + (++i); }
+  }
+
+  async accApi(d, ip) {
+    const op = d.op, dev = String(d.dev || "").slice(0, 40);
+    // ---------- สมัคร / ล็อกอิน ----------
+    if (op === "login" || op === "register") {
+      const id = String(d.id || "").trim(), idl = id.toLowerCase();
+      if (!ID_RE.test(id)) return { ok: false, error: "ID ต้องเป็น a-z, 0-9, _ ยาว 4–23 ตัว" };
+      if (!/^[0-9a-fh]{8,64}$/.test(String(d.ph || ""))) return { ok: false, error: "รหัสผ่านไม่ถูกต้อง" };
+      const ban = await this.banCheck(idl, dev, ip); if (ban) return { ok: false, ban };
+      let meta = await this.ctx.storage.get("a:" + idl), renamed = [];
+      if (op === "login") {
+        if (!meta) return { ok: false, code: "noacc" };
+        if (await this.pwHash(d.ph, meta.salt) !== meta.ph) return { ok: false, error: "Password ไม่ถูกต้อง" };
+      } else {
+        if (meta) return { ok: false, error: `ID "${id}" มีผู้ใช้แล้ว` };
+        const day = new Date().toISOString().slice(0, 10), rk = "ri:" + ip, rl = (await this.ctx.storage.get(rk)) || {};
+        if (ip && rl.day === day && rl.n >= 10) return { ok: false, error: "สมัครจากเครือข่ายนี้เกินกำหนดวันนี้แล้ว (10 บัญชี/วัน)" };
+        if (ip) await this.ctx.storage.put(rk, { day, n: rl.day === day ? rl.n + 1 : 1 });
+        const salt = rnd(12);
+        meta = { id, salt, ph: await this.pwHash(d.ph, salt), created: Date.now(), cash: 0, bank: 0, friends: {} };
+        // ย้ายข้อมูลจากเครื่อง (บัญชีเดิมก่อนมีเซิร์ฟเวอร์) — ชื่อตัวละครซ้ำกับคนอื่นจะต่อท้ายด้วย _2, _3 …
+        const D = d.data && typeof d.data === "object" ? d.data : null;
+        if (D) {
+          meta.cash = Math.max(0, Math.min(1e9, +D.cash || 0)); meta.bank = Math.max(0, Math.min(2147483647, +D.bank || 0));
+          if (D.friends && typeof D.friends === "object" && JSON.stringify(D.friends).length < 20000) meta.friends = D.friends;
+          for (const s of Object.keys(D.srv || {}).filter(x => SRV_RE.test(x)).slice(0, 12)) {
+            const S = D.srv[s] || {};
+            for (let slot = 0; slot < Math.min(15, (S.chars || []).length); slot++) {
+              const c = S.chars[slot]; if (!c || typeof c !== "object" || !c.name || JSON.stringify(c).length > MAX_CHAR) continue;
+              const nn = await this.uniqueName(c.name, idl, s, slot); if (nn !== c.name) renamed.push(`${c.name} → ${nn}`);
+              c.name = nn; c._v = 1; c._t = Date.now();
+              await this.ctx.storage.put("c:" + idl + ":" + s + ":" + slot, c); await this.ctx.storage.put("n:" + nn.toLowerCase(), { id: idl, srv: s, slot });
+            }
+            if (Array.isArray(S.storage) && JSON.stringify(S.storage).length < MAX_CHAR) await this.ctx.storage.put("s:" + idl + ":" + s, S.storage.slice(0, 1000));
+          }
+        }
+      }
+      this.touch(meta, dev, ip); await this.ctx.storage.put("a:" + idl, meta);
+      return { ok: true, token: await this.token(idl), acc: await this.loadAcc(idl, meta), renamed };
+    }
+    // ---------- ต้องล็อกอินแล้ว ----------
+    const idl = await this.tokenId(d.t); if (!idl) return { ok: false, relogin: true, error: "หมดเวลาเชื่อมต่อ กรุณาล็อกอินใหม่" };
+    const meta = await this.ctx.storage.get("a:" + idl); if (!meta) return { ok: false, relogin: true, error: "ไม่พบบัญชี" };
+    const ban = await this.live("b:" + idl); if (ban) return { ok: false, ban: { ban: true, until: ban.until, reason: ban.reason } };
+    const s = String(d.srv || ""), slot = d.slot | 0;
+    if (!SRV_RE.test(s) || slot < 0 || slot > 14) return { ok: false, error: "ข้อมูลไม่ถูกต้อง" };
+    const ck = "c:" + idl + ":" + s + ":" + slot;
+    if (op === "mkchar") {
+      const c = d.c; if (!c || typeof c !== "object" || JSON.stringify(c).length > MAX_CHAR) return { ok: false, error: "ข้อมูลตัวละครไม่ถูกต้อง" };
+      if (await this.ctx.storage.get(ck)) return { ok: false, error: "ช่องนี้มีตัวละครแล้ว" };
+      const name = String(c.name || ""); if (name.length < 4 || name.length > 23) return { ok: false, error: "ชื่อตัวละครต้องยาว 4–23 ตัวอักษร" };
+      if (await this.ctx.storage.get("n:" + name.toLowerCase())) return { ok: false, error: `ชื่อ "${name}" ถูกใช้แล้ว` };
+      const st = c.stats || {};
+      if (!meta.gm && ((st.baseLv | 0) > 1 || (st.jobLv | 0) > 1 || (c.zeny | 0) > 0 || (c.items || []).length > 5))
+        { await this.flag({ id: idl, ch: name, srv: s, t: "สร้างตัวละครที่เลเวล/ของเกินค่าเริ่มต้น", rej: true }); return { ok: false, error: "ข้อมูลตัวละครใหม่ไม่ถูกต้อง" }; }
+      c._v = 1; c._t = Date.now(); await this.ctx.storage.put(ck, c); await this.ctx.storage.put("n:" + name.toLowerCase(), { id: idl, srv: s, slot });
+      return { ok: true, v: 1 };
+    }
+    if (op === "delchar") {
+      const c = await this.ctx.storage.get(ck); if (!c) return { ok: true };
+      await this.ctx.storage.delete(ck); await this.ctx.storage.delete("n:" + String(c.name).toLowerCase());
+      for (const k of (await this.ctx.storage.list({ prefix: "h:" + ck.slice(2) + ":" })).keys()) await this.ctx.storage.delete(k);
+      return { ok: true };
+    }
+    if (op === "save") {
+      const p = await this.ctx.storage.get(ck), c = d.c;
+      if (!p) return { ok: false, error: "ไม่พบตัวละครบนเซิร์ฟเวอร์" };
+      if (!c || typeof c !== "object") return { ok: false, error: "ข้อมูลไม่ถูกต้อง" };
+      if ((d.v | 0) !== (p._v | 0)) return { ok: false, stale: true, error: "ตัวละครนี้ถูกเปิดจากที่อื่น หรือ GM แก้ไขข้อมูล — กรุณาล็อกอินใหม่" };
+      const size = JSON.stringify(c).length;
+      const chk = meta.gm ? { rej: [], soft: [] } : this.cheatCheck(p, c, size, d);
+      if (chk.rej.length) { await this.flag({ id: idl, ch: p.name, srv: s, slot, t: chk.rej.concat(chk.soft).join(" · "), rej: true }); return { ok: false, cheat: true, error: "พบข้อมูลผิดปกติ: " + chk.rej.join(", ") + "\nระบบไม่บันทึกข้อมูลนี้ และแจ้ง GM ตรวจสอบแล้ว" }; }
+      if (chk.soft.length) await this.flag({ id: idl, ch: p.name, srv: s, slot, t: chk.soft.join(" · "), rej: false });
+      // เก็บสำเนาย้อนหลัง (สำหรับ GM ย้อนข้อมูล) ทุก ~10 นาที เก็บไว้ 10 ชุดล่าสุด
+      const hk = "h:" + ck.slice(2) + ":", hs = await this.ctx.storage.list({ prefix: hk });
+      const lastT = hs.size ? Math.max(...[...hs.keys()].map(k => +k.slice(hk.length))) : 0;
+      if (Date.now() - lastT > SNAP_EVERY) {
+        await this.ctx.storage.put(hk + Date.now(), p);
+        const ks = [...hs.keys()].sort((a, b) => +a.slice(hk.length) - +b.slice(hk.length));
+        for (const k of ks.slice(0, Math.max(0, ks.length + 1 - SNAP_KEEP))) await this.ctx.storage.delete(k);
+      }
+      c.name = p.name; c._v = (p._v | 0) + 1; c._t = Date.now(); await this.ctx.storage.put(ck, c);
+      if (Array.isArray(d.st) && JSON.stringify(d.st).length < MAX_CHAR) await this.ctx.storage.put("s:" + idl + ":" + s, d.st.slice(0, 1000));
+      if (d.cash != null) meta.cash = Math.max(0, Math.min(1e9, +d.cash || 0));
+      if (d.bank != null) meta.bank = Math.max(0, Math.min(2147483647, +d.bank || 0));
+      if (d.friends && typeof d.friends === "object" && JSON.stringify(d.friends).length < 20000) meta.friends = d.friends;
+      this.touch(meta, dev, ip); await this.ctx.storage.put("a:" + idl, meta);
+      return { ok: true, v: c._v, soft: chk.soft.length ? 1 : 0 };
+    }
+    return { ok: false, error: "ไม่รู้จักคำสั่ง" };
+  }
+  // ตรวจจับโกง: เทียบกับเซฟครั้งก่อน · rej = ไม่ยอมบันทึก · soft = บันทึกแต่แจ้ง GM
+  cheatCheck(p, c, size, d) {
+    const rej = [], soft = [], S = c.stats || {}, PS = p.stats || {};
+    const min = Math.max(0.25, (Date.now() - (p._t || Date.now())) / 60000);
+    if (size > MAX_CHAR) rej.push("ข้อมูลตัวละครใหญ่ผิดปกติ");
+    if (c.name !== p.name) rej.push("เปลี่ยนชื่อตัวละคร");
+    if ((S.baseLv | 0) > 200 || (S.jobLv | 0) > 120 || (S.baseLv | 0) < 1) rej.push(`เลเวลผิดปกติ (Base ${S.baseLv} / Job ${S.jobLv})`);
+    for (const k of ["str", "agi", "vit", "int", "dex", "luk"]) if ((S[k] | 0) > 130 || (S[k] | 0) < 0) rej.push(`ค่า ${k.toUpperCase()} = ${S[k]}`);
+    if ((S.statusPoint | 0) > 3000 || (S.skillPoint | 0) > 500) rej.push(`แต้ม Status/Skill ผิดปกติ (${S.statusPoint}/${S.skillPoint})`);
+    if (S.god || S.infSp || (S.dropMul || 1) > 1 || (S.mobHp || 1) < 1) rej.push("เปิดโหมด GM (อมตะ/SP ไม่จำกัด/อัตราดรอป)");
+    const dB = (S.baseLv | 0) - (PS.baseLv | 0), dJ = (S.jobLv | 0) - (PS.jobLv | 0);
+    if (dB > 10 + min * 3) rej.push(`Base Lv เพิ่ม ${dB} ใน ${min.toFixed(1)} นาที`); else if (dB > 5 + min) soft.push(`Base Lv เพิ่มเร็ว (+${dB} ใน ${min.toFixed(1)} นาที)`);
+    if (S.job === PS.job && dJ > 10 + min * 3) rej.push(`Job Lv เพิ่ม ${dJ} ใน ${min.toFixed(1)} นาที`);
+    const z = +c.zeny || 0, dz = z - (+p.zeny || 0);
+    if (z < 0 || z > 2147483647) rej.push(`Zeny ผิดปกติ (${z})`);
+    else if (dz > 1e9) rej.push(`Zeny เพิ่ม ${dz.toLocaleString()}`);
+    else if (dz > 1e6 + min * 2e5) soft.push(`Zeny เพิ่มเร็ว (+${dz.toLocaleString()} ใน ${min.toFixed(1)} นาที)`);
+    const items = Array.isArray(c.items) ? c.items : [];
+    if (items.length > 500) rej.push(`ไอเทมในกระเป๋า ${items.length} ช่อง`);
+    if (items.some(x => !x || (x.n | 0) > 30000 || (x.n | 0) < 0 || !(x.id > 0))) rej.push("จำนวน/รหัสไอเทมผิดปกติ");
+    const cnt = L => (Array.isArray(L) ? L : []).reduce((a, x) => a + ((x && x.n) | 0 || 1), 0);
+    const dI = cnt(items) - cnt(p.items);
+    if (dI > 3000) soft.push(`ไอเทมเพิ่ม ${dI} ชิ้นในครั้งเดียว`);
+    if (Array.isArray(d.st) && d.st.length > 1000) rej.push("คลังเก็บของเกินจำนวน");
+    return { rej, soft };
+  }
+
+  // ======================= คำสั่ง GM =======================
+  async gmApi(d) {
+    const id = String(d.id || "").trim(), idl = id.toLowerCase(), by = String(d.by || "GM").slice(0, 24);
+    if (d.op === "list") {
+      const bans = [], now = Date.now();
+      for (const [kk, b] of await this.ctx.storage.list({ prefix: "b:" })) { if (b.until && b.until < now) await this.ctx.storage.delete(kk); else bans.push(b); }
+      bans.sort((a, b) => b.at - a.at);
+      return { ok: true, bans, log: (await this.ctx.storage.get("log")) || [], flags: (await this.ctx.storage.get("flags")) || [] };
+    }
+    if (d.op === "clrflags") { await this.ctx.storage.delete("flags"); await this.log("ล้างรายการผู้เล่นน่าสงสัย", by); return { ok: true }; }
+    if (!/^[A-Za-z0-9_]{1,24}$/.test(id)) return { ok: false, error: "ID ไม่ถูกต้อง" };
+    const meta = await this.ctx.storage.get("a:" + idl);
+    if (d.op === "ban") {
+      const mins = Math.max(0, Math.min(5256000, Math.round(+d.mins || 0)));            // 0 = ถาวร
+      const scope = ["id", "dev", "ip"].includes(d.scope) ? d.scope : "id";
+      const devs = scope !== "id" && meta ? (meta.devs || []) : [], ips = scope === "ip" && meta ? (meta.ips || []).slice(0, 3) : [];
+      const ban = { id: meta ? meta.id : id, at: Date.now(), until: mins ? Date.now() + mins * 60000 : 0, reason: String(d.reason || "").slice(0, 100), by, scope, devs, ips };
+      await this.ctx.storage.put("b:" + idl, ban);
+      for (const x of devs) await this.ctx.storage.put("bd:" + x, { id: idl, until: ban.until, reason: ban.reason });
+      for (const x of ips) await this.ctx.storage.put("bi:" + x, { id: idl, until: ban.until, reason: ban.reason });
+      const sc = { id: "เฉพาะ ID", dev: `ID + เครื่อง (${devs.length})`, ip: `ID + เครื่อง (${devs.length}) + IP (${ips.length})` }[scope];
+      await this.log(`บล็อก ${ban.id} ${mins ? mins + " นาที" : "ถาวร"} [${sc}]${ban.reason ? " (" + ban.reason + ")" : ""}`, by);
+      return { ok: true, ban, _kick: { a: idl, ban: { until: ban.until }, reason: ban.reason } };
+    }
+    if (d.op === "unban") {
+      const b = await this.ctx.storage.get("b:" + idl);
+      if (b) { for (const x of b.devs || []) await this.ctx.storage.delete("bd:" + x); for (const x of b.ips || []) await this.ctx.storage.delete("bi:" + x); await this.ctx.storage.delete("b:" + idl); }
+      await this.log(`ปลดบล็อก ${id}`, by); return { ok: true, had: !!b };
+    }
+    if (d.op === "kick") { await this.log(`เตะ ${id} ออกจากเกม${d.reason ? " (" + String(d.reason).slice(0, 100) + ")" : ""}`, by); return { ok: true, _kick: { a: idl, reason: String(d.reason || "").slice(0, 100) } }; }
+    if (d.op === "get") {                                 // ข้อมูลบัญชีบนเซิร์ฟเวอร์ (ดูได้แม้ผู้เล่นออฟไลน์)
+      if (!meta) return { ok: true, acc: null, ban: await this.live("b:" + idl) };
+      const chars = [];
+      for (const [k, c] of await this.ctx.storage.list({ prefix: "c:" + idl + ":" })) {
+        const [, , s, slot] = k.split(":"), st = c.stats || {};
+        chars.push({ srv: s, slot: +slot, name: c.name, job: st.job, lv: st.baseLv, jl: st.jobLv, zeny: c.zeny, map: c.map, x: c.x, y: c.y, t: c._t,
+          st: ["str", "agi", "vit", "int", "dex", "luk"].map(x => st[x] | 0), eq: (c.items || []).filter(x => x.eq).map(x => [x.eq, x.id, x.ref || 0]), ni: (c.items || []).length });
+      }
+      const flags = ((await this.ctx.storage.get("flags")) || []).filter(f => f.id === idl).slice(0, 30);
+      return { ok: true, acc: { id: meta.id, created: meta.created, last: meta.last, cash: meta.cash, bank: meta.bank, ndev: (meta.devs || []).length, nip: (meta.ips || []).length, ip: (meta.ips || [])[0] || "", gm: !!meta.gm }, chars, flags, ban: await this.live("b:" + idl) };
+    }
+    const s = String(d.srv || ""), slot = d.slot | 0, ck = "c:" + idl + ":" + s + ":" + slot, hk = "h:" + idl + ":" + s + ":" + slot + ":";
+    if (d.op === "hist") {
+      const L = [];
+      for (const [k, c] of await this.ctx.storage.list({ prefix: hk })) { const st = c.stats || {}; L.push({ at: +k.slice(hk.length), job: st.job, lv: st.baseLv, jl: st.jobLv, zeny: c.zeny, map: c.map, ni: (c.items || []).length }); }
+      L.sort((a, b) => b.at - a.at); return { ok: true, hist: L };
+    }
+    if (d.op === "rollback") {
+      const snap = await this.ctx.storage.get(hk + (+d.at)), cur = await this.ctx.storage.get(ck);
+      if (!snap || !cur) return { ok: false, error: "ไม่พบข้อมูลย้อนหลังชุดนี้" };
+      await this.ctx.storage.put(hk + Date.now(), cur);              // เก็บสถานะปัจจุบันไว้ก่อน (ย้อนกลับได้อีก)
+      snap.name = cur.name; snap._v = (cur._v | 0) + 1; snap._t = Date.now(); await this.ctx.storage.put(ck, snap);
+      await this.log(`ย้อนข้อมูล ${id} / ${cur.name} (${s}) กลับไปที่ ${new Date(+d.at).toISOString()}`, by);
+      return { ok: true, _kick: { a: idl, reason: "GM ย้อนข้อมูลตัวละครของคุณ — กรุณาล็อกอินใหม่" } };
+    }
+    return { ok: false, error: "ไม่รู้จักคำสั่ง" };
+  }
+
+  // ======================= ห้องเล่นหลายคน =======================
   webSocketMessage(ws, msg) {
     if (typeof msg !== "string" || msg.length > 8000) return;
     let d; try { d = JSON.parse(msg); } catch (e) { return; }
     if (!d || typeof d.id !== "string" || d.id.length > 16) return;
     if (d.t === "kick") return;                           // คำสั่งเตะมาจากเซิร์ฟเวอร์เท่านั้น
-    if (d.t === "gmq") { if (d.k !== gmKey(this.env)) return; delete d.k; }   // GM ขอดูข้อมูลผู้เล่น: ต้องมีรหัส GM
+    if (d.t === "gmq") { if (d.k !== (this.env.GM_KEY || "P@ssw0rd")) return; delete d.k; }   // GM ขอดูข้อมูลผู้เล่น: ต้องมีรหัส GM
     const a = ws.deserializeAttachment();
     if (!a || a.id !== d.id) ws.serializeAttachment({ id: d.id });
     if (d.t === "cfg") {                                  // ตั้งค่าร่วม: เก็บไว้ แล้วส่งให้ทุกคน
@@ -139,33 +400,6 @@ export class Room extends DurableObject {
       d.mobx = v; this.ctx.storage.put("cfg", { mobx: v, by: String(d.n || "").slice(0, 24) });
     }
     this.broadcast(ws, JSON.stringify(d));
-  }
-  // ---------- รายชื่อบล็อก (เก็บในห้อง "__gm") ----------
-  async banGet(id) {
-    id = String(id || "").trim().toLowerCase(); if (!id) return null;
-    const b = await this.ctx.storage.get("b:" + id); if (!b) return null;
-    if (b.until && b.until < Date.now()) { await this.ctx.storage.delete("b:" + id); return null; }   // หมดเวลาบล็อกแล้ว
-    return { ban: true, ...b };
-  }
-  async gmApi(d) {
-    const id = String(d.id || "").trim(), k = "b:" + id.toLowerCase(), by = String(d.by || "GM").slice(0, 24);
-    const log = async t => { const L = (await this.ctx.storage.get("log")) || []; L.unshift({ t, at: Date.now(), by }); await this.ctx.storage.put("log", L.slice(0, 100)); };
-    if (d.op === "list") {
-      const out = [], now = Date.now();
-      for (const [kk, b] of await this.ctx.storage.list({ prefix: "b:" })) { if (b.until && b.until < now) await this.ctx.storage.delete(kk); else out.push(b); }
-      out.sort((a, b) => b.at - a.at);
-      return { ok: true, bans: out, log: (await this.ctx.storage.get("log")) || [] };
-    }
-    if (!/^[A-Za-z0-9_]{1,24}$/.test(id)) return { ok: false, error: "ID ไม่ถูกต้อง" };
-    if (d.op === "ban") {
-      const mins = Math.max(0, Math.min(5256000, Math.round(+d.mins || 0)));            // 0 = ถาวร
-      const ban = { id, at: Date.now(), until: mins ? Date.now() + mins * 60000 : 0, reason: String(d.reason || "").slice(0, 100), by };
-      await this.ctx.storage.put(k, ban); await log(`บล็อก ${id} ${mins ? mins + ' นาที' : 'ถาวร'}${ban.reason ? ' (' + ban.reason + ')' : ''}`);
-      return { ok: true, ban };
-    }
-    if (d.op === "unban") { const had = await this.ctx.storage.delete(k); await log(`ปลดบล็อก ${id}`); return { ok: true, had }; }
-    if (d.op === "kick") { await log(`เตะ ${id} ออกจากเกม${d.reason ? ' (' + String(d.reason).slice(0, 100) + ')' : ''}`); return { ok: true }; }
-    return { ok: false, error: "ไม่รู้จักคำสั่ง" };
   }
   webSocketClose(ws) { this.bye(ws); }
   webSocketError(ws) { this.bye(ws); }
