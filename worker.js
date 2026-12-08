@@ -13,6 +13,20 @@ export default {
     }
 
     // ---- ไฟล์เกม ----
+    // เบราว์เซอร์ที่ยังจำหน้าแรกเวอร์ชันเก่า (Worker รุ่นแรกให้เก็บไว้ 1 วัน): สั่งล้างแคช HTTP ของเว็บนี้ครั้งเดียว
+    // → เข้าเว็บครั้งต่อไปจะได้หน้าโหลดใหม่ทันที (ไม่แตะตัวเกมที่เก็บไว้ใน Cache Storage)
+    const fresh = /(?:^|;\s*)rpv=3(?:;|$)/.test(req.headers.get("cookie") || "");
+    const res = await serve(req, env, url);
+    if (fresh || req.method !== "GET") return res;
+    const out = new Response(res.body, res);
+    out.headers.append("Set-Cookie", "rpv=3; Max-Age=31536000; Path=/; Secure; SameSite=Lax");
+    out.headers.set("Clear-Site-Data", '"cache"');
+    return out;
+  },
+};
+
+async function serve(req, env, url) {
+  {
     let path = decodeURIComponent(url.pathname);
     if (path.endsWith(".html")) {
       let clean = path.slice(0, -5);
@@ -46,8 +60,8 @@ export default {
     if (key.endsWith(".js")) h.set("content-type", "application/javascript");
     if (key.endsWith(".css")) h.set("content-type", "text/css");
     return new Response(obj.body, { headers: h });
-  },
-};
+  }
+}
 
 // ห้อง 1 ห้อง = 1 แผนที่ · ส่งต่อข้อความให้ทุกคนในห้อง (ใช้ Hibernation API ประหยัดโควตา)
 export class Room extends DurableObject {
