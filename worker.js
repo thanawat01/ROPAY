@@ -132,6 +132,11 @@ async function serve(req, env, url) {
 // =====================================================================
 const ID_RE = /^[A-Za-z0-9_]{4,23}$/, SRV_RE = /^[A-Za-z0-9_]{1,20}$/;
 const SNAP_EVERY = 10 * 60000, SNAP_KEEP = 10, MAX_CHAR = 120000;
+const nameErr = n => { n = String(n || "");
+  if (n.length < 4 || n.length > 23) return "ชื่อตัวละครต้องยาว 4–23 ตัวอักษร";
+  if (/[<>"'\\%]/.test(n) || n !== n.trim() || /\s{2,}/.test(n)) return "ชื่อมีตัวอักษรที่ใช้ไม่ได้";
+  if (/^(gm|admin|server|system)\b|^gm_/i.test(n)) return "ชื่อนี้สงวนไว้สำหรับทีมงาน";
+  return ""; };
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, "0")).join("");
 const rnd = n => hex(crypto.getRandomValues(new Uint8Array(n)));
@@ -200,6 +205,8 @@ export class Room extends DurableObject {
     for (const s in srv) for (let i = 0; i < srv[s].chars.length; i++) if (!srv[s].chars[i]) srv[s].chars[i] = null;
     return { id: meta.id, srv, cash: meta.cash || 0, bank: meta.bank || 0, friends: meta.friends || {}, created: meta.created };
   }
+  // ดัชนีย่อของตัวละคร (สำหรับรายชื่อผู้เล่นทั้งหมดใน GM Tool — ไม่ต้องอ่านข้อมูลตัวละครเต็ม)
+  async idxPut(idl, s, slot, c) { const st = c.stats || {}; await this.ctx.storage.put(`i:${idl}:${s}:${slot}`, { name: c.name, srv: s, job: st.job, lv: st.baseLv | 0, jl: st.jobLv | 0, zeny: +c.zeny || 0, map: c.map || "", t: c._t || 0 }); }
   async flag(f) { const L = (await this.ctx.storage.get("flags")) || []; L.unshift({ at: Date.now(), ...f }); await this.ctx.storage.put("flags", L.slice(0, 300)); }
   async log(t, by) { const L = (await this.ctx.storage.get("log")) || []; L.unshift({ t, at: Date.now(), by: by || "GM" }); await this.ctx.storage.put("log", L.slice(0, 200)); }
   touch(meta, dev, ip) {
@@ -213,6 +220,12 @@ export class Room extends DurableObject {
 
   async accApi(d, ip) {
     const op = d.op, dev = String(d.dev || "").slice(0, 40);
+    // ---------- เช็กชื่อตัวละครซ้ำ (ทั้งเกม ทุกเซิร์ฟเวอร์) ----------
+    if (op === "checkname") {
+      const e = nameErr(d.name); if (e) return { ok: true, free: false, error: e };
+      const o = await this.ctx.storage.get("n:" + String(d.name).toLowerCase());
+      return { ok: true, free: !o, error: o ? `ชื่อ "${d.name}" มีผู้เล่นอื่นใช้แล้ว` : "" };
+    }
     // ---------- สมัคร / ล็อกอิน ----------
     if (op === "login" || op === "register") {
       const id = String(d.id || "").trim(), idl = id.toLowerCase();
@@ -232,6 +245,14 @@ export class Room extends DurableObject {
         meta = { id, salt, ph: await this.pwHash(d.ph, salt), created: Date.now(), cash: 0, bank: 0, friends: {} };
         // ย้ายข้อมูลจากเครื่อง (บัญชีเดิมก่อนมีเซิร์ฟเวอร์) — ชื่อตัวละครซ้ำกับคนอื่นจะต่อท้ายด้วย _2, _3 …
         const D = d.data && typeof d.data === "object" ? d.data : null;
+        if (D) {                                          // ชื่อตัวละครซ้ำกับผู้เล่นอื่น → ให้ผู้เล่นตั้งชื่อใหม่ก่อน (ยังไม่สร้างบัญชี)
+          const seen = new Set(), dup = [];
+          for (const s of Object.keys(D.srv || {})) for (const c of (D.srv[s] || {}).chars || []) {
+            if (!c || !c.name) continue; const k = String(c.name).toLowerCase();
+            if (seen.has(k) || nameErr(c.name) || await this.ctx.storage.get("n:" + k)) dup.push(c.name); seen.add(k);
+          }
+          if (dup.length) return { ok: false, code: "dupnames", names: dup };
+        }
         if (D) {
           meta.cash = Math.max(0, Math.min(1e9, +D.cash || 0)); meta.bank = Math.max(0, Math.min(2147483647, +D.bank || 0));
           if (D.friends && typeof D.friends === "object" && JSON.stringify(D.friends).length < 20000) meta.friends = D.friends;
@@ -241,7 +262,7 @@ export class Room extends DurableObject {
               const c = S.chars[slot]; if (!c || typeof c !== "object" || !c.name || JSON.stringify(c).length > MAX_CHAR) continue;
               const nn = await this.uniqueName(c.name, idl, s, slot); if (nn !== c.name) renamed.push(`${c.name} → ${nn}`);
               c.name = nn; c._v = 1; c._t = Date.now();
-              await this.ctx.storage.put("c:" + idl + ":" + s + ":" + slot, c); await this.ctx.storage.put("n:" + nn.toLowerCase(), { id: idl, srv: s, slot });
+              await this.ctx.storage.put("c:" + idl + ":" + s + ":" + slot, c); await this.ctx.storage.put("n:" + nn.toLowerCase(), { id: idl, srv: s, slot }); await this.idxPut(idl, s, slot, c);
             }
             if (Array.isArray(S.storage) && JSON.stringify(S.storage).length < MAX_CHAR) await this.ctx.storage.put("s:" + idl + ":" + s, S.storage.slice(0, 1000));
           }
@@ -260,17 +281,17 @@ export class Room extends DurableObject {
     if (op === "mkchar") {
       const c = d.c; if (!c || typeof c !== "object" || JSON.stringify(c).length > MAX_CHAR) return { ok: false, error: "ข้อมูลตัวละครไม่ถูกต้อง" };
       if (await this.ctx.storage.get(ck)) return { ok: false, error: "ช่องนี้มีตัวละครแล้ว" };
-      const name = String(c.name || ""); if (name.length < 4 || name.length > 23) return { ok: false, error: "ชื่อตัวละครต้องยาว 4–23 ตัวอักษร" };
+      const name = String(c.name || ""), ne = nameErr(name); if (ne) return { ok: false, error: ne };
       if (await this.ctx.storage.get("n:" + name.toLowerCase())) return { ok: false, error: `ชื่อ "${name}" ถูกใช้แล้ว` };
       const st = c.stats || {};
       if (!meta.gm && ((st.baseLv | 0) > 1 || (st.jobLv | 0) > 1 || (c.zeny | 0) > 0 || (c.items || []).length > 5))
         { await this.flag({ id: idl, ch: name, srv: s, t: "สร้างตัวละครที่เลเวล/ของเกินค่าเริ่มต้น", rej: true }); return { ok: false, error: "ข้อมูลตัวละครใหม่ไม่ถูกต้อง" }; }
-      c._v = 1; c._t = Date.now(); await this.ctx.storage.put(ck, c); await this.ctx.storage.put("n:" + name.toLowerCase(), { id: idl, srv: s, slot });
+      c._v = 1; c._t = Date.now(); await this.ctx.storage.put(ck, c); await this.ctx.storage.put("n:" + name.toLowerCase(), { id: idl, srv: s, slot }); await this.idxPut(idl, s, slot, c);
       return { ok: true, v: 1 };
     }
     if (op === "delchar") {
       const c = await this.ctx.storage.get(ck); if (!c) return { ok: true };
-      await this.ctx.storage.delete(ck); await this.ctx.storage.delete("n:" + String(c.name).toLowerCase());
+      await this.ctx.storage.delete(ck); await this.ctx.storage.delete("n:" + String(c.name).toLowerCase()); await this.ctx.storage.delete("i" + ck.slice(1));
       for (const k of (await this.ctx.storage.list({ prefix: "h:" + ck.slice(2) + ":" })).keys()) await this.ctx.storage.delete(k);
       return { ok: true };
     }
@@ -291,7 +312,7 @@ export class Room extends DurableObject {
         const ks = [...hs.keys()].sort((a, b) => +a.slice(hk.length) - +b.slice(hk.length));
         for (const k of ks.slice(0, Math.max(0, ks.length + 1 - SNAP_KEEP))) await this.ctx.storage.delete(k);
       }
-      c.name = p.name; c._v = (p._v | 0) + 1; c._t = Date.now(); await this.ctx.storage.put(ck, c);
+      c.name = p.name; c._v = (p._v | 0) + 1; c._t = Date.now(); await this.ctx.storage.put(ck, c); await this.idxPut(idl, s, slot, c);
       if (Array.isArray(d.st) && JSON.stringify(d.st).length < MAX_CHAR) await this.ctx.storage.put("s:" + idl + ":" + s, d.st.slice(0, 1000));
       if (d.cash != null) meta.cash = Math.max(0, Math.min(1e9, +d.cash || 0));
       if (d.bank != null) meta.bank = Math.max(0, Math.min(2147483647, +d.bank || 0));
@@ -337,6 +358,21 @@ export class Room extends DurableObject {
       bans.sort((a, b) => b.at - a.at);
       return { ok: true, bans, log: (await this.ctx.storage.get("log")) || [], flags: (await this.ctx.storage.get("flags")) || [] };
     }
+    if (d.op === "users") {                               // รายชื่อผู้เล่นทั้งหมด เรียงตามเลเวล
+      if (!(await this.ctx.storage.get("idx_ok"))) {      // สร้างดัชนีครั้งแรก จากตัวละครที่มีอยู่แล้ว
+        for (const [k, c] of await this.ctx.storage.list({ prefix: "c:" })) { const [, i, s, sl] = k.split(":"); await this.idxPut(i, s, +sl, c); }
+        await this.ctx.storage.put("idx_ok", 1);
+      }
+      const now = Date.now(), bans = new Set(), metas = new Map(), rows = [];
+      for (const [k, b] of await this.ctx.storage.list({ prefix: "b:" })) if (!b.until || b.until > now) bans.add(k.slice(2));
+      for (const [k, m] of await this.ctx.storage.list({ prefix: "a:" })) metas.set(k.slice(2), m);
+      const has = new Set();
+      for (const [k, x] of await this.ctx.storage.list({ prefix: "i:" })) { const i = k.split(":")[1], m = metas.get(i); has.add(i);
+        rows.push({ ...x, id: m ? m.id : i, last: m ? m.last : 0, ban: bans.has(i) }); }
+      for (const [i, m] of metas) if (!has.has(i)) rows.push({ id: m.id, name: "", srv: "", job: "", lv: 0, jl: 0, zeny: 0, map: "", t: 0, last: m.last, ban: bans.has(i) });
+      rows.sort((a, b) => b.lv - a.lv || b.jl - a.jl || b.zeny - a.zeny);
+      return { ok: true, users: rows.slice(0, 1000), total: rows.length, accounts: metas.size };
+    }
     if (d.op === "clrflags") { await this.ctx.storage.delete("flags"); await this.log("ล้างรายการผู้เล่นน่าสงสัย", by); return { ok: true }; }
     if (!/^[A-Za-z0-9_]{1,24}$/.test(id)) return { ok: false, error: "ID ไม่ถูกต้อง" };
     const meta = await this.ctx.storage.get("a:" + idl);
@@ -379,7 +415,7 @@ export class Room extends DurableObject {
       const snap = await this.ctx.storage.get(hk + (+d.at)), cur = await this.ctx.storage.get(ck);
       if (!snap || !cur) return { ok: false, error: "ไม่พบข้อมูลย้อนหลังชุดนี้" };
       await this.ctx.storage.put(hk + Date.now(), cur);              // เก็บสถานะปัจจุบันไว้ก่อน (ย้อนกลับได้อีก)
-      snap.name = cur.name; snap._v = (cur._v | 0) + 1; snap._t = Date.now(); await this.ctx.storage.put(ck, snap);
+      snap.name = cur.name; snap._v = (cur._v | 0) + 1; snap._t = Date.now(); await this.ctx.storage.put(ck, snap); await this.idxPut(idl, s, slot, snap);
       await this.log(`ย้อนข้อมูล ${id} / ${cur.name} (${s}) กลับไปที่ ${new Date(+d.at).toISOString()}`, by);
       return { ok: true, _kick: { a: idl, reason: "GM ย้อนข้อมูลตัวละครของคุณ — กรุณาล็อกอินใหม่" } };
     }
