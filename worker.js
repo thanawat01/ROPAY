@@ -20,14 +20,26 @@ export default {
       return Response.redirect(url.origin + clean + url.search, 301);
     }
     let key = path.slice(1);
-    if (key === "") key = "ro-pay.html";
+    if (key === "") key = "loader.html";                              // หน้าแรก = หน้าโหลดเกม (มีแถบความคืบหน้า)
+    else if (key === "play") key = "ro-pay.html";                     // ตัวเกม
     else if (!/\.[a-z0-9]+$/i.test(key)) key += ".html";
 
-    const obj = await env.BUCKET.get(key, { onlyIf: req.headers });   // มี If-None-Match ตรง = ไม่ต้องโหลดใหม่ (304)
+    // HEAD = เช็กเวอร์ชันไฟล์ (หน้าโหลดใช้ดูว่าเกมในเครื่องยังใหม่อยู่ไหม) ไม่ต้องอ่านไฟล์ทั้งก้อน
+    if (req.method === "HEAD") {
+      let hd = await env.BUCKET.head(key);
+      if (!hd && key === "loader.html") hd = await env.BUCKET.head(key = "ro-pay.html");
+      if (!hd) return new Response(null, { status: 404 });
+      const h = new Headers(); hd.writeHttpMetadata(h); h.set("etag", hd.httpEtag); h.set("x-size", String(hd.size));
+      return new Response(null, { headers: h });
+    }
+    let obj = await env.BUCKET.get(key, { onlyIf: req.headers });   // มี If-None-Match ตรง = ไม่ต้องโหลดใหม่ (304)
+    if (!obj && key === "loader.html") obj = await env.BUCKET.get(key = "ro-pay.html", { onlyIf: req.headers });   // ยังไม่ได้อัปหน้าโหลด
     if (!obj) return new Response("Not found", { status: 404 });
     const h = new Headers();
     obj.writeHttpMetadata(h);
     h.set("etag", obj.httpEtag);
+    h.set("x-size", String(obj.size));
+    h.set("access-control-expose-headers", "etag, x-size");
     if (!("body" in obj) || !obj.body) return new Response(null, { status: 304, headers: h });
     h.set("cache-control", key.endsWith(".html") ? "no-cache" : "public, max-age=86400");
     if (key.endsWith(".html")) h.set("content-type", "text/html; charset=utf-8");
