@@ -1,0 +1,66 @@
+/* RO Pay — Worker: เสิร์ฟไฟล์เกมจาก R2 (ซ่อน .html) + ห้องเล่นหลายคน (Durable Object ต่อแผนที่) */
+import { DurableObject } from "cloudflare:workers";
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+
+    // ---- เล่นหลายคน: wss://…/ws?map=prontera ----
+    if (url.pathname === "/ws") {
+      if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket", { status: 426 });
+      const map = (url.searchParams.get("map") || "lobby").slice(0, 40);
+      return env.ROOM.get(env.ROOM.idFromName(map)).fetch(req);
+    }
+
+    // ---- ไฟล์เกม ----
+    let path = decodeURIComponent(url.pathname);
+    if (path.endsWith(".html")) {
+      let clean = path.slice(0, -5);
+      if (clean === "/index" || clean === "/ro-pay") clean = "/";
+      return Response.redirect(url.origin + clean + url.search, 301);
+    }
+    let key = path.slice(1);
+    if (key === "") key = "ro-pay.html";
+    else if (!/\.[a-z0-9]+$/i.test(key)) key += ".html";
+
+    const obj = await env.BUCKET.get(key, { onlyIf: req.headers });   // มี If-None-Match ตรง = ไม่ต้องโหลดใหม่ (304)
+    if (!obj) return new Response("Not found", { status: 404 });
+    const h = new Headers();
+    obj.writeHttpMetadata(h);
+    h.set("etag", obj.httpEtag);
+    if (!("body" in obj) || !obj.body) return new Response(null, { status: 304, headers: h });
+    h.set("cache-control", key.endsWith(".html") ? "no-cache" : "public, max-age=86400");
+    if (key.endsWith(".html")) h.set("content-type", "text/html; charset=utf-8");
+    if (key.endsWith(".js")) h.set("content-type", "application/javascript");
+    if (key.endsWith(".css")) h.set("content-type", "text/css");
+    return new Response(obj.body, { headers: h });
+  },
+};
+
+// ห้อง 1 ห้อง = 1 แผนที่ · ส่งต่อข้อความให้ทุกคนในห้อง (ใช้ Hibernation API ประหยัดโควตา)
+export class Room extends DurableObject {
+  async fetch(req) {
+    if (this.ctx.getWebSockets().length >= 50) return new Response("Room full", { status: 503 });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  webSocketMessage(ws, msg) {
+    if (typeof msg !== "string" || msg.length > 8000) return;
+    let d; try { d = JSON.parse(msg); } catch (e) { return; }
+    if (!d || typeof d.id !== "string" || d.id.length > 16) return;
+    const a = ws.deserializeAttachment();
+    if (!a || a.id !== d.id) ws.serializeAttachment({ id: d.id });
+    this.broadcast(ws, JSON.stringify(d));
+  }
+  webSocketClose(ws) { this.bye(ws); }
+  webSocketError(ws) { this.bye(ws); }
+  bye(ws) {
+    const a = ws.deserializeAttachment();
+    if (a && a.id) this.broadcast(ws, JSON.stringify({ t: "bye", id: a.id }));
+    try { ws.close(1000, "bye"); } catch (e) { }
+  }
+  broadcast(from, s) {
+    for (const o of this.ctx.getWebSockets()) if (o !== from) { try { o.send(s); } catch (e) { } }
+  }
+}
