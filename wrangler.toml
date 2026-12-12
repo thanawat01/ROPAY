@@ -11,6 +11,12 @@ name = "ropay"
 main = "worker.js"
 compatibility_date = "2025-06-01"
 workers_dev = true
+# เก็บตัวแปรที่ตั้งไว้ในหน้า Cloudflare (เช่น GM_KEY / PROMPTPAY_NAME) ไว้ ไม่ให้ deploy แล้วหาย
+keep_vars = true
+
+# เติม Cash: พร้อมเพย์รับเงิน (เลขนี้อยู่ใน QR ที่ผู้เล่นสแกนอยู่แล้ว)
+[vars]
+PROMPTPAY_ID = "0802069832"
 
 # ไฟล์เกม (ro-pay.html, เพลง, รูป)
 [[r2_buckets]]
