@@ -409,7 +409,7 @@ export class Room extends DurableObject {
       const chars = [];
       for (const [k, x] of await this.ctx.storage.list({ prefix: "i:" + idl + ":" })) { const [, , s, slot] = k.split(":"); chars.push({ srv: s, slot: +slot, name: x.name, job: x.job, lv: x.lv }); }
       const ol = []; for (const oid of (await this.ctx.storage.get("ou:" + idl)) || []) { const o = await this.ctx.storage.get("o:" + oid); if (o) ol.push(o); }
-      return { ok: true, id: meta.id, cash: cash(), chars, orders: ol, hist: (await this.ctx.storage.get("p:" + idl)) || [], pp: !!(this.env.PROMPTPAY_ID || this.env.PROMPTPAY_BILLER), ppName: this.env.PROMPTPAY_NAME || "", packs: (await this.mall()).packs };
+      return { ok: true, id: meta.id, cash: cash(), chars, orders: ol, hist: (await this.ctx.storage.get("p:" + idl)) || [], self: this.env.TOPUP_SELF === "1", pp: !!(this.env.PROMPTPAY_ID || this.env.PROMPTPAY_BILLER), ppName: this.env.PROMPTPAY_NAME || "", packs: (await this.mall()).packs };
     }
     if (op === "topup_new") {
       if (!this.env.PROMPTPAY_ID && !this.env.PROMPTPAY_BILLER) return { ok: false, error: "ยังไม่เปิดรับเติมเงิน (GM ยังไม่ได้ตั้งค่าพร้อมเพย์)" };
@@ -435,12 +435,13 @@ export class Room extends DurableObject {
       if (!this.env.BACKUP) return { ok: false, error: "เซิร์ฟเวอร์ยังไม่ได้ผูก bucket สำหรับเก็บสลิป" };
       await this.env.BACKUP.put("slips/" + o.oid, Uint8Array.from(atob(m[2]), c => c.charCodeAt(0)), { httpMetadata: { contentType: m[1] } });
       o.st = "review"; o.slip = Date.now();
-      const ac = await this.autoCheck(o, String(d.img));
+      const ac = this.env.TOPUP_SELF === "1" ? { ok: true, tr: "", self: 1 } : await this.autoCheck(o, String(d.img));   // TOPUP_SELF=1: ผู้เล่นยืนยันเอง ไม่ต้องรอ GM
       if (ac.ok) {                                        // สลิปถูกต้อง → เติม Cash ทันที
         meta.cash = Math.min(1e9, cash() + o.cash); await this.ctx.storage.put("a:" + idl, meta);
         if (ac.tr) await this.ctx.storage.put("tr:" + ac.tr, o.oid);
-        o.st = "paid"; o.by = "ระบบตรวจสลิป"; o.done = Date.now(); o.tr = ac.tr; await this.ctx.storage.put(k, o);
-        await this.log(`อนุมัติอัตโนมัติ: เติม ${o.cash.toLocaleString()} Cash ให้ ${o.id} (สลิป ${ac.tr} · ${o.baht.toFixed(2)} บาท)`, "ระบบตรวจสลิป");
+        const who = ac.self ? "ผู้เล่นยืนยันเอง" : "ระบบตรวจสลิป";
+        o.st = "paid"; o.by = who; o.done = Date.now(); o.tr = ac.tr; await this.ctx.storage.put(k, o);
+        await this.log(`อนุมัติอัตโนมัติ (${who}): เติม ${o.cash.toLocaleString()} Cash ให้ ${o.id} (${ac.tr ? "สลิป " + ac.tr + " · " : ""}${o.baht.toFixed(2)} บาท)`, who);
         return { ok: true, order: o, auto: true, cash: meta.cash };
       }
       if (ac.why) o.auto = ac.why; if (ac.tr) o.tr = ac.tr;
