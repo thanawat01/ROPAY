@@ -130,6 +130,22 @@ async function serve(req, env, url) {
 //   · "__all:<เซิร์ฟ>"     ห้องรวมของเซิร์ฟเวอร์ (ใครออนไลน์ · กระซิบ · เพื่อน · คำสั่งเตะ)
 //   · "__gm"               ฐานข้อมูลบัญชีผู้เล่น + ระบบ GM (ไม่มีคนต่อ WebSocket)
 // =====================================================================
+const PACKS = [[100, 35], [500, 165], [1000, 320], [3000, 950], [5000, 1550], [10000, 3000]];   // [Cash, บาท]
+// QR พร้อมเพย์ (มาตรฐาน EMVCo ของ ธปท.) · id = เบอร์มือถือ 10 หลัก / เลขบัตร ปชช.-นิติบุคคล 13 หลัก / e-Wallet 15 หลัก
+// Bill Payment (Ref1/Ref2) — ใช้ได้เมื่อมี Biller ID 15 หลักจากธนาคาร (บัญชีร้านค้า/นิติบุคคล) ตั้งเป็น PROMPTPAY_BILLER
+function billPayload(biller, ref1, ref2, amount) {
+  const f = (t, v) => t + String(v.length).padStart(2, "0") + v, R = x => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 20);
+  let p = f("00", "01") + f("01", "12") + f("30", f("00", "A000000677010112") + f("01", String(biller).replace(/\D/g, "")) + f("02", R(ref1)) + (R(ref2) ? f("03", R(ref2)) : "")) + f("53", "764") + f("54", amount.toFixed(2)) + f("58", "TH") + "6304";
+  let c = 0xFFFF; for (let i = 0; i < p.length; i++) { c ^= p.charCodeAt(i) << 8; for (let j = 0; j < 8; j++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; }
+  return p + c.toString(16).toUpperCase().padStart(4, "0");
+}
+function ppPayload(id, amount) {
+  id = String(id).replace(/\D/g, ""); const f = (t, v) => t + String(v.length).padStart(2, "0") + v;
+  const acc = id.length >= 15 ? f("03", id) : id.length >= 13 ? f("02", id) : f("01", ("0000000000000" + id.replace(/^0/, "66")).slice(-13));
+  let p = f("00", "01") + f("01", "12") + f("29", f("00", "A000000677010111") + acc) + f("53", "764") + f("54", amount.toFixed(2)) + f("58", "TH") + "6304";
+  let c = 0xFFFF; for (let i = 0; i < p.length; i++) { c ^= p.charCodeAt(i) << 8; for (let j = 0; j < 8; j++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; }
+  return p + c.toString(16).toUpperCase().padStart(4, "0");
+}
 const ID_RE = /^[A-Za-z0-9_]{4,23}$/, SRV_RE = /^[A-Za-z0-9_]{1,20}$/;
 const SNAP_EVERY = 10 * 60000, SNAP_KEEP = 10, MAX_CHAR = 120000;
 const nextBackup = () => { const d = new Date(); d.setUTCHours(21, 0, 0, 0); if (d <= Date.now()) d.setUTCDate(d.getUTCDate() + 1); return d.getTime(); };   // 04:00 เวลาไทย
@@ -262,6 +278,7 @@ export class Room extends DurableObject {
       if (op === "login") {
         if (!meta) return { ok: false, code: "noacc" };
         if (await this.pwHash(d.ph, meta.salt) !== meta.ph) return { ok: false, error: "Password ไม่ถูกต้อง" };
+        if (d.web) return { ok: true, token: await this.token(idl), id: meta.id };   // หน้าเว็บ (เติม Cash / Item Mall): ไม่ต้องโหลดตัวละครทั้งหมด
       } else {
         if (meta) return { ok: false, error: `ID "${id}" มีผู้ใช้แล้ว` };
         const day = new Date().toISOString().slice(0, 10), rk = "ri:" + ip, rl = (await this.ctx.storage.get(rk)) || {};
@@ -301,8 +318,14 @@ export class Room extends DurableObject {
     const idl = await this.tokenId(d.t); if (!idl) return { ok: false, relogin: true, error: "หมดเวลาเชื่อมต่อ กรุณาล็อกอินใหม่" };
     const meta = await this.ctx.storage.get("a:" + idl); if (!meta) return { ok: false, relogin: true, error: "ไม่พบบัญชี" };
     const ban = await this.live("b:" + idl); if (ban) return { ok: false, ban: { ban: true, until: ban.until, reason: ban.reason } };
+    const shop = await this.shopApi(op, d, idl, meta); if (shop) return shop;
     const s = String(d.srv || ""), slot = d.slot | 0;
     if (!SRV_RE.test(s) || slot < 0 || slot > 14) return { ok: false, error: "ข้อมูลไม่ถูกต้อง" };
+    if (op === "mail_take") {                             // ของจาก Item Mall บนเว็บ → กล่องจดหมาย (RODEX) ของตัวละครนี้
+      const L = (await this.ctx.storage.get("m:" + idl)) || [], mine = L.filter(m => m.srv === s && m.slot === slot);
+      if (mine.length) await this.ctx.storage.put("m:" + idl, L.filter(m => !(m.srv === s && m.slot === slot)));
+      return { ok: true, mail: mine, cash: meta.cash || 0 };
+    }
     const ck = "c:" + idl + ":" + s + ":" + slot;
     if (op === "mkchar") {
       const c = d.c; if (!c || typeof c !== "object" || JSON.stringify(c).length > MAX_CHAR) return { ok: false, error: "ข้อมูลตัวละครไม่ถูกต้อง" };
@@ -340,13 +363,111 @@ export class Room extends DurableObject {
       }
       c.name = p.name; c._v = (p._v | 0) + 1; c._t = Date.now(); await this.ctx.storage.put(ck, c); await this.idxPut(idl, s, slot, c);
       if (Array.isArray(d.st) && JSON.stringify(d.st).length < MAX_CHAR) await this.ctx.storage.put("s:" + idl + ":" + s, d.st.slice(0, 1000));
-      if (d.cash != null) meta.cash = Math.max(0, Math.min(1e9, +d.cash || 0));
+      // Cash ไม่รับค่าจากเครื่องผู้เล่นแล้ว — เปลี่ยนได้เฉพาะผ่านเซิร์ฟเวอร์ (spend / เติมเงินที่ GM อนุมัติ / mall_buy)
       if (d.bank != null) meta.bank = Math.max(0, Math.min(2147483647, +d.bank || 0));
       if (d.friends && typeof d.friends === "object" && JSON.stringify(d.friends).length < 20000) meta.friends = d.friends;
       this.touch(meta, dev, ip); await this.ctx.storage.put("a:" + idl, meta);
       return { ok: true, v: c._v, soft: chk.soft.length ? 1 : 0 };
     }
     return { ok: false, error: "ไม่รู้จักคำสั่ง" };
+  }
+  // ======================= Cash: เติมเงิน (QR พร้อมเพย์ + GM อนุมัติ) / Item Mall บนเว็บ / ซื้อใน Cash Shop ของเกม =======================
+  async mall() {                                          // รายการสินค้า + ราคา (ไฟล์ mall.json ใน bucket "ropay" — อัปพร้อมไฟล์เกม)
+    if (this._mall && Date.now() - this._mallT < 300000) return this._mall;
+    try { const f = await this.env.BUCKET.get("mall.json"); if (f) { const j = await f.json(); const P = {}; for (const t of j.tabs || []) for (const [id, p] of t[2] || []) if (p > 0) P[id] = p; this._mall = { P, packs: j.packs || PACKS }; this._mallT = Date.now(); } } catch (e) { }
+    return this._mall || { P: {}, packs: PACKS };
+  }
+  qrOf(o) { const E = this.env; return E.PROMPTPAY_BILLER ? billPayload(E.PROMPTPAY_BILLER, o.oid, o.id, o.baht) : E.PROMPTPAY_ID ? ppPayload(E.PROMPTPAY_ID, o.baht) : ""; }
+  // ตรวจสลิปอัตโนมัติด้วย EasySlip (ตั้ง EASYSLIP_KEY) · ผ่าน = อนุมัติเอง · ไม่ผ่าน = ส่งให้ GM ตรวจ
+  async autoCheck(o, img) {
+    const E = this.env; if (!E.EASYSLIP_KEY) return { ok: false, why: "" };
+    let j; try {
+      const r = await fetch("https://api.easyslip.com/v2/verify/bank", { method: "POST", headers: { "Authorization": "Bearer " + E.EASYSLIP_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({ base64: img, matchAmount: o.baht, matchAccount: E.EASYSLIP_MATCH_ACCOUNT !== "0", checkDuplicate: true, remark: "ropay " + o.oid }) });
+      j = await r.json();
+    } catch (e) { return { ok: false, why: "ต่อระบบตรวจสลิปไม่ได้" }; }
+    if (!j || !j.success || !j.data) return { ok: false, why: (j && j.error && (j.error.code + " " + (j.error.message || ""))) || "ตรวจสลิปไม่ผ่าน" };
+    const D = j.data, raw = D.rawSlip || {}, amt = +((raw.amount || {}).amount), tr = String(raw.transRef || "");
+    if (D.isDuplicate) return { ok: false, why: "สลิปนี้เคยใช้แล้ว", tr };
+    if (tr && await this.ctx.storage.get("tr:" + tr)) return { ok: false, why: "สลิปนี้เคยใช้กับรายการอื่นแล้ว", tr };
+    if (!(Math.abs(amt - o.baht) < 0.005) || D.isAmountMatched === false) return { ok: false, why: `ยอดในสลิป ${amt} ไม่ตรงกับ ${o.baht.toFixed(2)}`, tr };
+    if (E.EASYSLIP_MATCH_ACCOUNT !== "0" && !D.matchedAccount) return { ok: false, why: "บัญชีผู้รับในสลิปไม่ตรงกับบัญชีร้าน", tr };
+    return { ok: true, tr, amt };
+  }
+  async hist(idl, h) { const k = "p:" + idl, L = (await this.ctx.storage.get(k)) || []; L.unshift({ at: Date.now(), ...h }); await this.ctx.storage.put(k, L.slice(0, 60)); }
+  async shopApi(op, d, idl, meta) {
+    const cash = () => meta.cash || 0;
+    if (op === "cash") return { ok: true, cash: cash() };
+    if (op === "spend") {                                 // ซื้อใน Cash Shop ของเกม: หัก Cash ที่เซิร์ฟเวอร์ก่อน แล้วเกมค่อยให้ของ
+      const n = Math.round(+d.n || 0); if (n <= 0 || n > 1e7) return { ok: false, error: "จำนวนไม่ถูกต้อง" };
+      if (cash() < n) return { ok: false, error: `Cash ไม่พอ (มี ${cash().toLocaleString()})`, cash: cash() };
+      meta.cash = cash() - n; await this.ctx.storage.put("a:" + idl, meta);
+      await this.hist(idl, { t: "game", n: -n, what: String(d.what || "").slice(0, 120) });
+      return { ok: true, cash: meta.cash };
+    }
+    if (op === "webinfo") {                               // หน้าเว็บ: ยอด Cash + รายชื่อตัวละคร + ประวัติ
+      const chars = [];
+      for (const [k, x] of await this.ctx.storage.list({ prefix: "i:" + idl + ":" })) { const [, , s, slot] = k.split(":"); chars.push({ srv: s, slot: +slot, name: x.name, job: x.job, lv: x.lv }); }
+      const ol = []; for (const oid of (await this.ctx.storage.get("ou:" + idl)) || []) { const o = await this.ctx.storage.get("o:" + oid); if (o) ol.push(o); }
+      return { ok: true, id: meta.id, cash: cash(), chars, orders: ol, hist: (await this.ctx.storage.get("p:" + idl)) || [], pp: !!(this.env.PROMPTPAY_ID || this.env.PROMPTPAY_BILLER), ppName: this.env.PROMPTPAY_NAME || "", packs: (await this.mall()).packs };
+    }
+    if (op === "topup_new") {
+      if (!this.env.PROMPTPAY_ID && !this.env.PROMPTPAY_BILLER) return { ok: false, error: "ยังไม่เปิดรับเติมเงิน (GM ยังไม่ได้ตั้งค่าพร้อมเพย์)" };
+      const pk = (await this.mall()).packs.find(p => p[0] === (d.cash | 0)); if (!pk) return { ok: false, error: "ไม่มีแพ็กเกจนี้" };
+      const ou = (await this.ctx.storage.get("ou:" + idl)) || [];
+      let wait = 0; for (const oid of ou) { const o = await this.ctx.storage.get("o:" + oid); if (o && (o.st === "wait" || o.st === "review")) wait++; }
+      if (wait >= 3) return { ok: false, error: "มีรายการรอตรวจสอบอยู่ 3 รายการแล้ว — รอ GM อนุมัติก่อน" };
+      const oid = new Date().toISOString().replace(/\D/g, "").slice(2, 14) + rnd(2), sat = 1 + (crypto.getRandomValues(new Uint8Array(1))[0] % 99);
+      const o = { oid, idl, id: meta.id, cash: pk[0], baht: Math.round(pk[1] * 100 + sat) / 100, st: "wait", at: Date.now() };
+      await this.ctx.storage.put("o:" + oid, o); ou.unshift(oid); await this.ctx.storage.put("ou:" + idl, ou.slice(0, 30));
+      return { ok: true, order: o, qr: this.qrOf(o), ppName: this.env.PROMPTPAY_NAME || "", ref: !!this.env.PROMPTPAY_BILLER };
+    }
+    if (op === "topup_qr") {
+      const o = await this.ctx.storage.get("o:" + String(d.oid || "")); if (!o || o.idl !== idl) return { ok: false, error: "ไม่พบรายการ" };
+      return { ok: true, qr: this.qrOf(o), ppName: this.env.PROMPTPAY_NAME || "", ref: !!this.env.PROMPTPAY_BILLER };
+    }
+    if (op === "topup_slip") {
+      const k = "o:" + String(d.oid || ""), o = await this.ctx.storage.get(k);
+      if (!o || o.idl !== idl) return { ok: false, error: "ไม่พบรายการ" };
+      if (o.st !== "wait" && o.st !== "review") return { ok: false, error: "รายการนี้ปิดไปแล้ว" };
+      const m = String(d.img || "").match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/); if (!m) return { ok: false, error: "ไฟล์สลิปต้องเป็นรูป JPG/PNG" };
+      if (m[2].length > 1100000) return { ok: false, error: "รูปสลิปใหญ่เกินไป (ไม่เกิน ~800 KB)" };
+      if (!this.env.BACKUP) return { ok: false, error: "เซิร์ฟเวอร์ยังไม่ได้ผูก bucket สำหรับเก็บสลิป" };
+      await this.env.BACKUP.put("slips/" + o.oid, Uint8Array.from(atob(m[2]), c => c.charCodeAt(0)), { httpMetadata: { contentType: m[1] } });
+      o.st = "review"; o.slip = Date.now();
+      const ac = await this.autoCheck(o, String(d.img));
+      if (ac.ok) {                                        // สลิปถูกต้อง → เติม Cash ทันที
+        meta.cash = Math.min(1e9, cash() + o.cash); await this.ctx.storage.put("a:" + idl, meta);
+        if (ac.tr) await this.ctx.storage.put("tr:" + ac.tr, o.oid);
+        o.st = "paid"; o.by = "ระบบตรวจสลิป"; o.done = Date.now(); o.tr = ac.tr; await this.ctx.storage.put(k, o);
+        await this.log(`อนุมัติอัตโนมัติ: เติม ${o.cash.toLocaleString()} Cash ให้ ${o.id} (สลิป ${ac.tr} · ${o.baht.toFixed(2)} บาท)`, "ระบบตรวจสลิป");
+        return { ok: true, order: o, auto: true, cash: meta.cash };
+      }
+      if (ac.why) o.auto = ac.why; if (ac.tr) o.tr = ac.tr;
+      await this.ctx.storage.put(k, o);
+      return { ok: true, order: o };
+    }
+    if (op === "topup_cancel") {
+      const k = "o:" + String(d.oid || ""), o = await this.ctx.storage.get(k);
+      if (!o || o.idl !== idl || o.st !== "wait") return { ok: false, error: "ยกเลิกไม่ได้" };
+      o.st = "cancel"; o.done = Date.now(); await this.ctx.storage.put(k, o); return { ok: true };
+    }
+    if (op === "mall_buy") {                              // Item Mall บนเว็บ → ส่งของเข้า RODEX ของตัวละครที่เลือก
+      const s = String(d.srv || ""), slot = d.slot | 0, ix = await this.ctx.storage.get(`i:${idl}:${s}:${slot}`);
+      if (!SRV_RE.test(s) || !ix) return { ok: false, error: "ไม่พบตัวละครที่เลือก" };
+      const { P } = await this.mall(), items = [];
+      for (const it of Array.isArray(d.items) ? d.items.slice(0, 40) : []) { const id = +it[0] | 0, n = Math.max(1, Math.min(99, +it[1] | 0)); if (!P[id]) return { ok: false, error: `สินค้า ${id} ไม่มีขายแล้ว` }; items.push([id, n, P[id]]); }
+      if (!items.length) return { ok: false, error: "ยังไม่ได้เลือกสินค้า" };
+      const tot = items.reduce((a, [, n, p]) => a + n * p, 0);
+      if (cash() < tot) return { ok: false, error: `Cash ไม่พอ (ต้องใช้ ${tot.toLocaleString()} · มี ${cash().toLocaleString()})`, cash: cash() };
+      meta.cash = cash() - tot; await this.ctx.storage.put("a:" + idl, meta);
+      const L = (await this.ctx.storage.get("m:" + idl)) || [];
+      for (let i = 0; i < items.length; i += 5) L.push({ srv: s, slot, t: Date.now(), items: items.slice(i, i + 5).map(([id, n]) => [id, n]) });
+      await this.ctx.storage.put("m:" + idl, L.slice(-200));
+      await this.hist(idl, { t: "mall", n: -tot, to: ix.name, srv: s, items: items.map(([id, n]) => [id, n]) });
+      return { ok: true, cash: meta.cash, to: ix.name };
+    }
+    return null;
   }
   // ตรวจจับโกง: เทียบกับเซฟครั้งก่อน · rej = ไม่ยอมบันทึก · soft = บันทึกแต่แจ้ง GM
   cheatCheck(p, c, size, d) {
@@ -426,6 +547,38 @@ export class Room extends DurableObject {
       for (const [i, m] of metas) if (!has.has(i)) rows.push({ id: m.id, name: "", srv: "", job: "", lv: 0, jl: 0, zeny: 0, map: "", t: 0, last: m.last, ban: bans.has(i) });
       rows.sort((a, b) => b.lv - a.lv || b.jl - a.jl || b.zeny - a.zeny);
       return { ok: true, users: rows.slice(0, 1000), total: rows.length, accounts: metas.size };
+    }
+    if (d.op === "orders") {                              // รายการเติม Cash (รอโอน / รอตรวจสลิป / อนุมัติแล้ว / ปฏิเสธ)
+      const L = [];
+      for (const [, o] of await this.ctx.storage.list({ prefix: "o:", reverse: true, limit: 400 })) if (!d.st || d.st === "all" || o.st === d.st) L.push(o);
+      return { ok: true, orders: L.slice(0, 200), pp: !!(this.env.PROMPTPAY_ID || this.env.PROMPTPAY_BILLER), auto: !!this.env.EASYSLIP_KEY };
+    }
+    if (d.op === "slip") {
+      const o = await this.ctx.storage.get("o:" + String(d.oid || "")); if (!o || !o.slip) return { ok: false, error: "ไม่มีสลิป" };
+      const f = this.env.BACKUP && await this.env.BACKUP.get("slips/" + o.oid); if (!f) return { ok: false, error: "ไม่พบไฟล์สลิป" };
+      const b = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < b.length; i += 8192) bin += String.fromCharCode(...b.subarray(i, i + 8192));
+      return { ok: true, img: "data:" + (f.httpMetadata && f.httpMetadata.contentType || "image/jpeg") + ";base64," + btoa(bin) };
+    }
+    if (d.op === "order_ok" || d.op === "order_no") {
+      const k = "o:" + String(d.oid || ""), o = await this.ctx.storage.get(k); if (!o) return { ok: false, error: "ไม่พบรายการ" };
+      if (o.st === "paid") return { ok: false, error: "รายการนี้อนุมัติไปแล้ว" };
+      if (d.op === "order_ok") {
+        const m = await this.ctx.storage.get("a:" + o.idl); if (!m) return { ok: false, error: "ไม่พบบัญชี" };
+        m.cash = Math.min(1e9, (m.cash || 0) + o.cash); await this.ctx.storage.put("a:" + o.idl, m);
+        o.st = "paid"; o.by = by; o.done = Date.now(); await this.ctx.storage.put(k, o); if (o.tr) await this.ctx.storage.put("tr:" + o.tr, o.oid);
+        await this.log(`อนุมัติเติม ${o.cash.toLocaleString()} Cash ให้ ${o.id} (โอน ${o.baht.toFixed(2)} บาท · ${o.oid})`, by);
+        return { ok: true, cash: m.cash };
+      }
+      o.st = "rej"; o.by = by; o.done = Date.now(); o.why = String(d.reason || "").slice(0, 100); await this.ctx.storage.put(k, o);
+      await this.log(`ปฏิเสธรายการเติม ${o.oid} ของ ${o.id}${o.why ? " (" + o.why + ")" : ""}`, by);
+      return { ok: true };
+    }
+    if (d.op === "addcash") {                             // GM เพิ่ม/ลด Cash ด้วยมือ
+      const m = await this.ctx.storage.get("a:" + idl); if (!m) return { ok: false, error: `ไม่พบบัญชี "${id}"` };
+      const n = Math.round(+d.n || 0); if (!n || Math.abs(n) > 1e7) return { ok: false, error: "จำนวนไม่ถูกต้อง" };
+      m.cash = Math.max(0, Math.min(1e9, (m.cash || 0) + n)); await this.ctx.storage.put("a:" + idl, m);
+      await this.log(`${n > 0 ? "เพิ่ม" : "ลด"} Cash ${Math.abs(n).toLocaleString()} ให้ ${m.id} (คงเหลือ ${m.cash.toLocaleString()})${d.reason ? " · " + String(d.reason).slice(0, 80) : ""}`, by);
+      return { ok: true, cash: m.cash };
     }
     if (d.op === "clrflags") { await this.ctx.storage.delete("flags"); await this.log("ล้างรายการผู้เล่นน่าสงสัย", by); return { ok: true }; }
     if (!/^[A-Za-z0-9_]{1,24}$/.test(id)) return { ok: false, error: "ID ไม่ถูกต้อง" };
